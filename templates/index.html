@@ -1,0 +1,240 @@
+{% load static %}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Pocket Mind</title>
+<link rel="stylesheet" href="{% static 'style.css' %}">
+</head>
+<body>
+<div id="app">
+
+  <div class="screen active" id="screen-home">
+    <div class="topbar"><div><div class="topbar-title">Pocket Mind</div><div class="topbar-sub">Your ideas, fully thought through</div></div></div>
+    <div class="scroll">
+      <div class="new-idea-btn" onclick="openNew()">
+        <div class="mic-icon">🎙</div>
+        <div class="new-idea-btn-text"><strong>New idea thread</strong><span>Name it, then record your first note</span></div>
+      </div>
+      <div class="section-label">Threads</div>
+      <div id="ideas-list"></div>
+    </div>
+    <div class="fab" onclick="openRecord(null)" title="Quick capture">🎙</div>
+  </div>
+
+  <div class="screen" id="screen-detail">
+    <div class="back-btn" onclick="goHome()">← Back</div>
+    <div class="detail-header"><div class="detail-title" id="d-title"></div><div class="detail-meta" id="d-meta"></div></div>
+    <div class="tabs">
+      <div class="tab active" onclick="tab('analysis')">Analysis</div>
+      <div class="tab" onclick="tab('notes')">Voice notes</div>
+    </div>
+    <div class="scroll">
+      <div class="tab-content active" id="tab-analysis"></div>
+      <div class="tab-content" id="tab-notes"></div>
+    </div>
+  </div>
+
+  <div class="screen" id="screen-record">
+    <div class="record-close" onclick="closeRecord()">✕</div>
+    <div class="record-screen">
+      <div class="record-idea-label">Recording for</div>
+      <div class="record-idea-name" id="r-name"></div>
+      <div class="mic-ring">
+        <div class="mic-ring-pulse" id="p1"></div><div class="mic-ring-pulse p2" id="p2"></div><div class="mic-ring-pulse p3" id="p3"></div>
+        <div class="mic-center" id="mic-btn" onclick="toggleRec()">🎙</div>
+      </div>
+      <div class="record-status" id="r-status">Tap to start recording</div>
+      <div class="record-timer" id="r-timer">0:00</div>
+      <textarea class="modal-input" id="tx" rows="4" style="resize:none;margin-bottom:20px" placeholder="Your words appear here as you speak. You can also type or edit."></textarea>
+      <div class="record-actions">
+        <button class="btn btn-ghost" onclick="closeRecord()">Cancel</button>
+        <button class="btn btn-primary" id="save-btn" style="display:none" onclick="saveNote()">Save &amp; analyze</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="modal">
+    <div class="modal">
+      <div class="modal-title">Name your idea thread</div>
+      <input class="modal-input" id="idea-name" placeholder="e.g. Invoice tracker for freelancers" maxlength="80">
+      <div class="modal-actions">
+        <button class="btn btn-ghost" onclick="$('modal').classList.remove('open')">Cancel</button>
+        <button class="btn btn-primary" onclick="createIdea()">Create &amp; record</button>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<script>const CSRF = "{{ csrf_token }}";</script>
+{% verbatim %}
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
+async function api(url, body) {
+  const r = await fetch(url, body ? { method: "POST", headers: { "X-CSRFToken": CSRF }, body } : {});
+  const d = await r.json();
+  if (!r.ok) throw new Error(d.error || "Request failed");
+  return d;
+}
+const ago = iso => {
+  const m = Math.round((Date.now() - new Date(iso)) / 60000);
+  return m < 1 ? "just now" : m < 60 ? m + " min ago" : m < 1440 ? Math.round(m / 60) + " h ago" : Math.round(m / 1440) + " d ago";
+};
+const COLOR = { ready: "green", processing: "amber", error: "red", idle: "accent" };
+const PILL = {
+  ready: '<span class="pill pill-ready">✓ Analysis ready</span>',
+  processing: '<span class="pill pill-processing">⟳ Analyzing…</span>',
+  error: '<span class="pill" style="background:rgba(224,82,82,.15);color:var(--red)">! Analysis failed</span>',
+  idle: ""
+};
+const BADGE = { high: ["f-high", "High risk"], medium: ["f-med", "Medium risk"], low: ["f-low", "Low risk"] };
+let current = null, currentTitle = "", shownStatus = null, seen = {}, target = null;
+let recording = false, mr = null, sr = null, chunks = [], blob = null, secs = 0, tick = null;
+
+function show(n) { document.querySelectorAll(".screen").forEach(s => s.classList.toggle("active", s.id === "screen-" + n)); }
+function goHome() { current = null; show("home"); poll(); }
+function tab(n) {
+  document.querySelectorAll(".tab").forEach((t, i) => t.classList.toggle("active", ["analysis", "notes"][i] === n));
+  document.querySelectorAll(".tab-content").forEach(c => c.classList.toggle("active", c.id === "tab-" + n));
+}
+
+function renderHome(list) {
+  $("ideas-list").innerHTML = list.length ? list.map(i => `
+    <div class="idea-card" onclick="openIdea(${i.id})">
+      <div class="idea-card-accent" style="background:var(--${COLOR[i.status]})"></div>
+      <div class="idea-card-top"><div class="idea-card-name">${esc(i.title)}</div></div>
+      <div class="idea-card-meta">${i.notes} voice note${i.notes === 1 ? "" : "s"} · Updated ${ago(i.updated)}</div>
+      <div class="idea-card-status">${PILL[i.status]}</div>
+    </div>`).join("")
+    : '<div class="empty"><div class="empty-icon">🎙</div><div class="empty-text">No ideas yet. Tap the mic and say one out loud.</div></div>';
+}
+
+async function openIdea(id, keepTab) {
+  current = id;
+  const i = await api("/api/ideas/" + id);
+  shownStatus = seen[id] = i.status;
+  currentTitle = i.title;
+  $("d-title").textContent = i.title;
+  $("d-meta").innerHTML = `<span>${i.voice_notes.length} voice note${i.voice_notes.length === 1 ? "" : "s"}</span><span>Updated ${ago(i.updated)}</span>`;
+
+  let a = '<div style="height:16px"></div>';
+  if (i.status === "processing") a += '<div class="processing-banner"><div class="spinner"></div><div class="processing-text">Mapping assumptions in the background. You will get a notification when it is done.</div></div>';
+  if (i.status === "error") a += `<div class="processing-banner" style="border-color:var(--red)"><div class="processing-text" style="color:var(--red)">Analysis failed: ${esc(i.error)}</div></div><button class="btn btn-primary" style="margin-bottom:16px" onclick="retry(${id})">Retry analysis</button>`;
+  if (i.status === "idle") a += '<div class="empty"><div class="empty-text">Record your first voice note to start the analysis.</div></div>';
+  if (i.analysis.length) a += '<div class="analysis-heading">Assumption map</div>' + i.analysis.map(x => {
+    const [cls, label] = BADGE[String(x.fragility).toLowerCase()] || BADGE.medium;
+    return `<div class="assumption-card">
+      <div class="assumption-top"><div class="assumption-text">${esc(x.assumption)}</div><span class="fragility-badge ${cls}">${label}</span></div>
+      <div class="assumption-problem">${esc(x.why_shaky)}</div>
+      <div class="assumption-resolve"><div class="assumption-resolve-label">How to test this</div><div class="assumption-resolve-text">${esc(x.how_to_test)}</div></div>
+    </div>`;
+  }).join("");
+  $("tab-analysis").innerHTML = a;
+
+  $("tab-notes").innerHTML = '<div style="height:16px"></div>' + i.voice_notes.map(n => `
+    <div class="voice-note">
+      <div class="voice-note-time">${new Date(n.created).toLocaleString()} · ${Math.floor(n.duration / 60)}:${String(n.duration % 60).padStart(2, "0")}</div>
+      ${n.audio ? `<audio controls preload="none" src="${esc(n.audio)}" style="width:100%;margin:8px 0"></audio>` : ""}
+      <div class="transcript">${esc(n.transcript)}</div>
+      <div class="expires">${n.audio ? "⏱ Audio expires in " + n.days_left + " days · " : "Audio expired · "}Transcript kept permanently</div>
+    </div>`).join("") + `<button class="btn btn-primary" style="width:100%;margin-top:16px" onclick="openRecord(${id})">+ Add voice note</button>`;
+
+  if (!keepTab) tab("analysis");
+  show("detail");
+}
+async function retry(id) { await api(`/api/ideas/${id}/analyze`, new FormData()); openIdea(id, true); }
+
+function openNew() { $("idea-name").value = ""; $("modal").classList.add("open"); setTimeout(() => $("idea-name").focus(), 50); }
+async function createIdea() {
+  const title = $("idea-name").value.trim();
+  if (!title) return $("idea-name").focus();
+  const f = new FormData(); f.append("title", title);
+  const i = await api("/api/ideas/new", f);
+  $("modal").classList.remove("open");
+  openRecord(i.id, i.title);
+}
+
+function openRecord(id, title) {
+  target = id;
+  $("r-name").textContent = id ? (title || currentTitle) : "New idea";
+  resetRec(); show("record");
+  if ("Notification" in window && Notification.permission === "default") Notification.requestPermission();
+}
+function resetRec() {
+  recording = false; secs = 0; blob = null; chunks = []; clearInterval(tick);
+  $("tx").value = ""; $("r-timer").textContent = "0:00"; $("r-status").textContent = "Tap to start recording";
+  $("save-btn").style.display = "none"; $("mic-btn").classList.remove("recording"); $("mic-btn").textContent = "🎙";
+  ["p1", "p2", "p3"].forEach(p => $(p).classList.remove("recording"));
+}
+function closeRecord() { if (recording) stopRec(); target ? openIdea(target) : goHome(); }
+async function toggleRec() { recording ? stopRec() : await startRec(); }
+
+async function startRec() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    chunks = []; mr = new MediaRecorder(stream);
+    mr.ondataavailable = e => chunks.push(e.data);
+    mr.onstop = () => { blob = new Blob(chunks, { type: mr.mimeType }); stream.getTracks().forEach(t => t.stop()); };
+    mr.start();
+  } catch (e) {
+    $("r-status").textContent = "Microphone unavailable. Allow access, or type your idea below.";
+    $("save-btn").style.display = "inline-block";
+    return;
+  }
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (SR) {
+    sr = new SR(); sr.continuous = true; sr.lang = navigator.language;
+    sr.onresult = e => { for (let k = e.resultIndex; k < e.results.length; k++) if (e.results[k].isFinal) $("tx").value += e.results[k][0].transcript.trim() + " "; };
+    sr.onend = () => { if (recording) try { sr.start(); } catch (_) {} };
+    sr.start();
+  }
+  recording = true; secs = 0;
+  $("mic-btn").classList.add("recording"); $("mic-btn").textContent = "■";
+  ["p1", "p2", "p3"].forEach(p => $(p).classList.add("recording"));
+  $("r-status").textContent = SR ? "Recording…" : "Recording. Live transcript is not supported in this browser, so type below.";
+  tick = setInterval(() => { secs++; $("r-timer").textContent = Math.floor(secs / 60) + ":" + String(secs % 60).padStart(2, "0"); }, 1000);
+}
+function stopRec() {
+  recording = false; clearInterval(tick);
+  if (mr && mr.state !== "inactive") mr.stop();
+  if (sr) sr.stop();
+  $("mic-btn").classList.remove("recording"); $("mic-btn").textContent = "🎙";
+  ["p1", "p2", "p3"].forEach(p => $(p).classList.remove("recording"));
+  $("r-status").textContent = "Done. Check the transcript, then save.";
+  $("save-btn").style.display = "inline-block";
+}
+$("tx").addEventListener("input", () => { $("save-btn").style.display = "inline-block"; });
+
+async function saveNote() {
+  if (recording) { stopRec(); await new Promise(r => setTimeout(r, 400)); }
+  const f = new FormData();
+  f.append("transcript", $("tx").value.trim()); f.append("duration", secs);
+  if (blob) f.append("audio", blob, "note." + (blob.type.includes("mp4") ? "m4a" : "webm"));
+  $("save-btn").disabled = true;
+  try {
+    const r = await api(target ? `/api/ideas/${target}/notes` : "/api/notes", f);
+    resetRec(); await openIdea(r.id);
+  } catch (e) { $("r-status").textContent = e.message; }
+  $("save-btn").disabled = false;
+}
+
+async function poll() {
+  let list;
+  try { list = await api("/api/ideas"); } catch (_) { return; }
+  list.forEach(i => {
+    if (seen[i.id] === "processing" && i.status !== "processing" && "Notification" in window && Notification.permission === "granted")
+      new Notification(i.status === "ready" ? "Analysis ready" : "Analysis failed", { body: i.title });
+    seen[i.id] = i.status;
+  });
+  if ($("screen-home").classList.contains("active")) renderHome(list);
+  const c = list.find(i => i.id === current);
+  if (c && c.status !== shownStatus && $("screen-detail").classList.contains("active")) openIdea(current, true);
+}
+$("idea-name").addEventListener("keydown", e => { if (e.key === "Enter") createIdea(); });
+poll(); setInterval(poll, 4000);
+</script>
+{% endverbatim %}
+</body>
+</html>
